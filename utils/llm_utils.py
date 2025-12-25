@@ -27,6 +27,35 @@ import re
 
 load_dotenv()
 
+import json
+from datetime import datetime
+
+def log_prompts(system_prompt: str, user_prompt: str, phase: str):
+    """Writes system and user prompts to a debug log with high readability."""
+    log_file = "llm_prompt_debug.log"
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    
+    def pretty_format(text: str):
+        try:
+            # Check if the string is actually JSON (like a schema)
+            return json.dumps(json.loads(text), indent=4)
+        except:
+            # If it's text, clean up literal \n for physical line breaks
+            return text.replace("\\n", "\n").replace('\\"', '"')
+
+    with open(log_file, "a", encoding="utf-8") as f:
+        f.write(f"\n{'#'*100}\n")
+        f.write(f"### PHASE: {phase.upper()} | TIME: {timestamp}\n")
+        f.write(f"{'#'*100}\n\n")
+        
+        f.write("--- SYSTEM PROMPT ---\n")
+        f.write(f"{pretty_format(system_prompt)}\n\n")
+        
+        f.write("--- USER PROMPT ---\n")
+        f.write(f"{pretty_format(user_prompt)}\n\n")
+        
+        f.write(f"{'='*100}\n\n")
+
 NO_THINK_MODE = os.environ.get("NO_THINK_MODE", "true")
 
 # Retry configuration

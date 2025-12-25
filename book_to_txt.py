@@ -251,16 +251,29 @@ def extract_main_content(text, start_marker="PROLOGUE", end_marker="ABOUT THE AU
         return text
     
 def normalize_line_breaks(text):
-    # Split the text into lines
-    lines = text.splitlines()
+    """
+    Enhanced 'Smart Reflow' logic: 
+    Merges artificial hard-wraps while preserving true paragraph breaks.
+    """
+    # 1. Normalize all line endings to standard Unix \n
+    text = text.replace('\r\n', '\n')
     
-    # Filter out empty lines and strip any leading/trailing whitespace
-    non_empty_lines = [line.strip() for line in lines if line.strip()]
+    # 2. Identify real paragraph breaks. 
+    # In Gutenberg/Textract, these are typically 2 or more newlines.
+    # We protect them with a unique placeholder.
+    text = re.sub(r'\n\s*\n+', '[[PARA_BREAK]]', text)
     
-    # Join the lines with a single line break
-    normalized_text = '\n'.join(non_empty_lines)
+    # 3. Merge remaining single newlines (artifact hard-wraps) into spaces
+    text = text.replace('\n', ' ')
     
-    return normalized_text
+    # 4. Restore the intentional paragraph breaks
+    text = text.replace('[[PARA_BREAK]]', '\n\n')
+    
+    # 5. Clean up whitespace (collapsing multiple spaces into one)
+    text = re.sub(r' +', ' ', text)
+    
+    return text.strip()
+
 
 def save_book(edited_text):
     with open("converted_book.txt", "w", encoding="utf-8") as fout:

@@ -364,7 +364,7 @@ with gr.Blocks(css=css, theme=gr.themes.Default()) as gradio_app:
                     choices=["✅ Emotion tags processed - will be used in audiobook", "❌ No emotion tags - standard narration will be used"],
                     value="❌ No emotion tags - standard narration will be used",  # Always start with default
                     label="Emotion Tags Status",
-                    interactive=False,
+                    interactive=True,
                     info="This will update automatically when you process emotion tags in Step 3.5"
                 )
             

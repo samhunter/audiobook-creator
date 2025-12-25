@@ -599,17 +599,19 @@ async def generate_audio_with_multiple_voices(output_format, narrator_gender, ge
         if has_emotion_tags:
             yield "Removing existing emotion tags from JSONL data as per user preference"
             import re
-            for item in json_data_array:
-                if "line" in item and item["line"]:
-                    # Remove emotion tags from the line
-                    line_without_tags = re.sub(r'<(?:laugh|chuckle|sigh|cough|sniffle|groan|yawn|gasp)>\s*', '', item["line"])
-                    item["line"] = line_without_tags
-    
+            for item in json_data_array:    
+                # Determine which key exists
+                key = "content" if "content" in item else "line"
+                if key in item and item[key]:
+                    line_without_tags = re.sub(r'<(?:laugh|chuckle|sigh|cough|sniffle|groan|yawn|gasp)>\s*', '', item[key])
+                    item[key] = line_without_tags
+
     # Apply text preprocessing for Orpheus TTS to prevent repetition issues
     if TTS_MODEL.lower() == "orpheus":
         for item in json_data_array:
-            if "line" in item and item["line"]:
-                item["line"] = preprocess_text_for_tts(item["line"])
+            key = "content" if "content" in item else "line"
+            if key in item and item[key]:
+                item[key] = preprocess_text_for_tts(item[key])
         yield "Applied text preprocessing for Orpheus TTS"
 
     # Load mappings for character gender
@@ -653,7 +655,9 @@ async def generate_audio_with_multiple_voices(output_format, narrator_gender, ge
         async with semaphore:
             nonlocal progress_counter
 
-            line = doc["line"].strip()
+            #line = doc["line"].strip()
+            # Try 'content' first, fallback to 'line'
+            line = doc.get("content", doc.get("line", "")).strip()
 
             if not line or is_only_punctuation(line):
                 progress_bar.update(1)

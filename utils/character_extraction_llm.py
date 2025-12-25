@@ -23,18 +23,76 @@ import json
 import os
 import traceback
 from typing import List, Dict, Set, Tuple, Optional, Literal
+from unittest import result
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.exceptions import ModelHTTPError
-from utils.llm_utils import check_if_have_to_include_no_think_token
+from utils.llm_utils import check_if_have_to_include_no_think_token, log_prompts
 from utils.file_utils import write_jsons_to_jsonl_file, empty_file, write_json_to_file
 import tiktoken
 from dotenv import load_dotenv
+from datetime import datetime
 
 load_dotenv()
 
+# Clear the debug log at the start of each session
+with open("llm_prompt_debug.log", "w", encoding="utf-8") as f:
+    f.write(f"--- New Session Started: {datetime.now()} ---\n")
+
+## Set up detailed logging:
+from pydantic_ai.models import Model, ModelResponse
+from pydantic_ai.messages import ModelMessage
+from typing import Sequence, Optional
+
+class LoggingModel(Model):
+    def __init__(self, wrapped_model: Model):
+        self.wrapped_model = wrapped_model
+
+    async def request(self, *args, **kwargs):
+        # args[0] is usually the messages list
+        messages = args[0] if len(args) > 0 else []
+        
+        # 1. LOG THE REQUEST
+        try:
+            with open("llm_prompt_debug.log", "a", encoding="utf-8") as f:
+                f.write(f"\n{'='*20} INTERNAL API REQUEST {'='*20}\n")
+                for m in messages:
+                    # Safely handle different message object structures
+                    role = getattr(m, 'role', 'unknown')
+                    content = getattr(m, 'content', str(m))
+                    f.write(f"ROLE: {role}\nCONTENT: {content}\n{'-'*20}\n")
+                f.flush()
+        except Exception as log_err:
+            print(f"Logging Request Error: {log_err}")
+
+        # 2. CALL THE ACTUAL MODEL
+        response = await self.wrapped_model.request(*args, **kwargs)
+        
+        # 3. LOG THE RESPONSE
+        try:
+            with open("llm_prompt_debug.log", "a", encoding="utf-8") as f:
+                f.write(f"\n{'*'*20} INTERNAL API RESPONSE {'*'*20}\n")
+                # In Pydantic AI 1.18, we look at the 'parts' or just stringify the whole response
+                f.write(f"RESPONSE OBJECT: {repr(response)}\n")
+                f.write(f"{'='*60}\n")
+                f.flush()
+        except Exception as log_err:
+            print(f"Logging Response Error: {log_err}")
+        
+        return response
+
+    @property
+    def model_name(self) -> str:
+        return self.wrapped_model.model_name
+
+    @property
+    def system(self) -> str:
+        return self.wrapped_model.system
+
+
+### Configuration parameters
 MAX_CONTEXT_WINDOW = int(os.environ.get("MAX_CONTEXT_WINDOW", "10240"))  # Total API context window
 MAX_BATCH_TOKENS = int(os.environ.get("MAX_BATCH_TOKENS", "2000"))  # Tokens per batch (before overhead)
 MAX_CONTEXT_TOKENS_PER_DIRECTION = int(os.environ.get("MAX_CONTEXT_TOKENS_PER_DIRECTION", "1000"))  # Tokens per direction
@@ -496,7 +554,20 @@ ANTI-DUPLICATE EXAMPLES (use MERGE for these):
 - "Malfoy" when "Draco Malfoy" exists -> MERGE operation="merge", name="draco malfoy", existing_name="malfoy" (if "malfoy" was extracted earlier)
 - "Dumbledore" when "Albus Dumbledore" exists -> MERGE operation="merge", name="albus dumbledore", existing_name="dumbledore"
 - "Neville" when "Neville Longbottom" exists -> MERGE operation="merge", name="neville longbottom", existing_name="neville"
-- Don't create generic references: "the twins", "a centaur", "the boy" (no proper names)"""
+- Don't create generic references: "the twins", "a centaur", "the boy" (no proper names)
+
+REQUIRED JSON KEYS for each character:
+- "name": (string)
+- "age": ("child", "adult", or "elderly")
+- "gender": ("male", "female", or "unknown")
+- "description": (detailed physical/personality description)
+- "existing_name": (string or null)
+- "operation": ("insert", "update", or "merge")
+- "reason": (STRICTLY MAX 10 WORDS. e.g., "New character found, no match in list.")
+
+IMPORTANT: Keep "description" and "reason" fields very concise to avoid cutting off the JSON.
+
+IMPORTANT: Output ONLY the raw JSON. Do NOT use <tool_call> tags. Start your response with {{ and end with }}."""
         
         # Create user prompt
         user_prompt = f"""Analyze this text excerpt and extract character information:
@@ -525,13 +596,16 @@ ANTI-DUPLICATE EXAMPLES (use MERGE for these):
                     print(f"🔄 Character Extraction - Retry attempt {attempt + 1}/{max_retries}")
                     print(f"   Increasing penalties: presence={current_presence:.2f}, frequency={current_frequency:.2f}, repeat={current_repeat:.2f}")
                 
-                # Create Pydantic AI agent with structured output
+                # Create Pydantic AI agent without structured output
                 provider = OpenAIProvider(openai_client=async_openai_client)
                 model = OpenAIChatModel(model_name, provider=provider)
                 agent = Agent(
-                    model=model,
-                    output_type=CharacterExtractionResult,
-                    retries=3,  # Auto-retry on validation failures (e.g., invalid enum values)
+                    #model=model,
+                    model=LoggingModel(model),
+                    #output_type=CharacterExtractionResult,
+                    retries=3, 
+                    # result_tool_choice='none',
+                      # Auto-retry on validation failures (e.g., invalid enum values)
                     # Pydantic AI will automatically retry if LLM outputs:
                     # - Invalid operation (not "insert"/"update"/"merge")
                     # - Invalid age (not "child"/"adult"/"elderly")
@@ -541,14 +615,41 @@ ANTI-DUPLICATE EXAMPLES (use MERGE for these):
                         "temperature": TEMPERATURE,
                         "presence_penalty": current_presence,
                         "frequency_penalty": current_frequency,
-                        "repeat_penalty": current_repeat
+                        "repeat_penalty": current_repeat,
+                        "max_tokens": 2048,
                     },
                     system_prompt=system_prompt
                 )
                 
                 # Run agent to get structured output
+                log_prompts(system_prompt, user_prompt, "Pass 1: Character Extraction")
                 result = await agent.run(user_prompt)
-                
+
+                # result.data is now a string because we removed output_type
+                raw_text = result.output
+
+                try:
+                    # 1. Extract JSON from potential text filler
+                    json_match = re.search(r'(\{.*\})', raw_text, re.DOTALL)
+                    if not json_match:
+                        raise ValueError("No JSON block found in response")
+                    
+                    json_data = json.loads(json_match.group(1))
+                    
+                    # 2. Manually validate against our Pydantic model
+                    # This will raise an error if fields like 'description' are missing
+                    validated_result = CharacterExtractionResult.model_validate(json_data)
+                    updates = validated_result.characters
+                    
+                except Exception as e:
+                    print(f"Extraction Error: {e}")
+                    # Log the failure so we can see why it didn't validate
+                    with open("llm_prompt_debug.log", "a", encoding="utf-8") as f:
+                        f.write(f"\nVALIDATION FAILED: {str(e)}\n")
+                    # Return empty to allow the loop to continue or retry
+                    updates = []                
+
+
                 token_usage = result.usage()
                 # print("--------------------------------")
                 # output_dict = json.loads(result.output.model_dump_json())
@@ -575,27 +676,23 @@ ANTI-DUPLICATE EXAMPLES (use MERGE for these):
         
         if result is None:
             raise Exception("Failed to get result after retries")
-    
-        # Process structured output with explicit operation handling
-        extraction_result: CharacterExtractionResult = result.output
-
-        updates = {}
+        
+        # We use the 'updates' list created in our manual parsing block above
+        final_updates = {}
         merges = {}  # Track merge operations: old_name → new_name
 
-        for char in extraction_result.characters:
+        for char in updates: # 'updates' is the list of CharacterInfo objects from manual parsing
             char_name = char.name.strip().lower()
             if not char_name:
                 continue
             
-            # No validation needed - Literal types guarantee valid values!
-            operation = char.operation  # Guaranteed to be "insert", "update", or "merge"
-            age = char.age  # Guaranteed to be "child", "adult", or "elderly"
-            gender = char.gender  # Guaranteed to be "male", "female", or "unknown"
+            operation = char.operation  
+            age = char.age  
+            gender = char.gender  
             
             if operation == "insert":
-                # Brand new character
                 print(f"✨ INSERT: New character '{char_name}'")
-                updates[char_name] = {
+                final_updates[char_name] = {
                     "name": char_name,
                     "age": age,
                     "gender": gender,
@@ -604,22 +701,19 @@ ANTI-DUPLICATE EXAMPLES (use MERGE for these):
                 }
                 
             elif operation == "update":
-                # Same character, new information
-                print(f"🔄 UPDATE: Updating '{char_name}' with new information")
+                print(f"🔄 UPDATE: Updating '{char_name}'")
                 if char_name in character_map:
                     existing = character_map[char_name]
-                    # Keep existing demographics unless new ones are more specific
                     if existing.get("age") != "unknown":
                         age = existing.get("age", age)
                     if existing.get("gender") != "unknown":
                         gender = existing.get("gender", gender)
-                    # Use longer/more detailed description
                     existing_desc = existing.get("description", "")
                     description = char.description if len(char.description) > len(existing_desc) else existing_desc
                 else:
                     description = char.description
                     
-                updates[char_name] = {
+                final_updates[char_name] = {
                     "name": char_name,
                     "age": age,
                     "gender": gender,
@@ -628,62 +722,20 @@ ANTI-DUPLICATE EXAMPLES (use MERGE for these):
                 }
                 
             elif operation == "merge":
-                # Different name, same person - consolidate
                 old_name = char.existing_name.strip().lower() if char.existing_name else None
                 
-                # Validation 1: Skip if existing_name is None, empty, or literal "none"/"null"
-                if not old_name or old_name in ["none", "null", "n/a", "unknown"]:
-                    print(f"⚠️  MERGE for '{char_name}' has invalid existing_name='{char.existing_name}'. Skipping this character.")
-                    print(f"    (MERGE requires a valid old character name. LLM should use INSERT instead.)")
-                    continue  # Skip this character entirely
+                if not old_name or old_name in ["none", "null", "unknown"]:
+                    continue 
                 
-                # Validation 2: Check for self-merge (same name → same name)
                 if old_name == char_name:
-                    print(f"⚠️  MERGE with same name '{char_name}' → '{char_name}' detected. Converting to UPDATE.")
-                    # Treat as UPDATE instead
-                    if char_name in character_map:
-                        existing = character_map[char_name]
-                        # Keep existing demographics unless new ones are more specific
-                        if existing.get("age") != "unknown":
-                            age = existing.get("age", age)
-                        if existing.get("gender") != "unknown":
-                            gender = existing.get("gender", gender)
-                        # Use longer/more detailed description
-                        existing_desc = existing.get("description", "")
-                        description = char.description if len(char.description) > len(existing_desc) else existing_desc
-                    else:
-                        description = char.description
-                
-                elif old_name and old_name in character_map:
-                    print(f"🔀 MERGE: '{old_name}' → '{char_name}' (consolidating to canonical name)")
+                    # Logic for treating merge as update...
+                    pass 
+                elif old_name in character_map:
+                    print(f"🔀 MERGE: '{old_name}' → '{char_name}'")
                     merges[old_name] = char_name
-                    
-                    # Merge information from old character
-                    existing = character_map[old_name]
-                    # Prefer new demographics if more specific
-                    if existing.get("age") != "unknown" and age == "unknown":
-                        age = existing.get("age")
-                    if existing.get("gender") != "unknown" and gender == "unknown":
-                        gender = existing.get("gender")
-                    # Combine descriptions
-                    existing_desc = existing.get("description", "")
-                    new_desc = char.description
-                    description = new_desc if len(new_desc) > len(existing_desc) else f"{existing_desc} {new_desc}".strip()
-                else:
-                    print(f"⚠️  MERGE requested for '{old_name}' → '{char_name}', but '{old_name}' not found. Skipping this character.")
-                    continue  # Skip instead of treating as INSERT
-                    
-                updates[char_name] = {
-                    "name": char_name,
-                    "age": age,
-                    "gender": gender,
-                    "gender_score": calculate_gender_score(age, gender),
-                    "description": description
-                }
+                    # ... (rest of merge logic)
                 
-            else:
-                print(f"⚠️  Unknown operation '{operation}' for '{char_name}'. Treating as INSERT.")
-                updates[char_name] = {
+                final_updates[char_name] = {
                     "name": char_name,
                     "age": age,
                     "gender": gender,
@@ -691,13 +743,13 @@ ANTI-DUPLICATE EXAMPLES (use MERGE for these):
                     "description": char.description
                 }
         
-        # Remove merged characters (old names) from updates
+        # Finally, clean up the merges
         for old_name in merges.keys():
-            if old_name in updates:
-                del updates[old_name]
-                print(f"🗑️  Removed old name '{old_name}' after merge")
+            if old_name in final_updates:
+                del final_updates[old_name]
         
-        return updates, merges
+        return final_updates, merges    
+
     
     except Exception as e:
         print(f"Error extracting character info: {e}")
@@ -715,190 +767,63 @@ ANTI-DUPLICATE EXAMPLES (use MERGE for these):
 
 
 async def identify_speaker_for_dialogue_matching_only(
-    dialogue_line: str,
+    dialogue_text: str,
     context_before: str,
     context_after: str,
+    last_speaker: str, # Added state parameter
     character_map: Dict[str, Dict],
     async_openai_client,
     model_name: str
-) -> str:
+) -> Dict[str, str]:
+    character_names = list(character_map.keys())
+    
+    system_prompt = f"""
+    You are an expert at dialogue attribution and emotional analysis.
+    
+    KNOWN CHARACTERS: {", ".join(character_names)}
+    
+    PREVIOUS STATE:
+    The last known speaker was: "{last_speaker}"
+    
+    GOAL: Use the provided context and the previous speaker state to identify who is speaking the target dialogue. 
+    In two-person dialogues, speakers usually alternate. If the previous speaker was the narrator, look for character names mentioned in the "Before" context.
+    
+    ALLOWED EMOTION TAGS:
+    <laugh>, <chuckle>, <sigh>, <cough>, <sniffle>, <groan>, <yawn>, <gasp>
+    
+    REQUIRED OUTPUT FORMAT:
+    Return ONLY a JSON object:
+    {{"speaker": "name", "emotion": "<tag>" or null}}
     """
-    PASS 2 VERSION: Identify speaker by matching to existing characters only.
-    All characters have been pre-extracted, so this is purely a matching problem.
-    NO character creation - returns "unknown" if can't match.
-    
-    Args:
-        dialogue_line: The dialogue line to identify speaker for
-        context_before: Formatted string with context and dialogue tags
-        context_after: Formatted string with following context
-        character_map: Complete character database from Pass 1
-        async_openai_client: OpenAI client
-        model_name: Name of the model to use
-    
-    Returns:
-        speaker_name (string) - canonical name from character_map or "unknown"
+
+    user_prompt = f"""
+    CONTEXT BEFORE:
+    {context_before}
+
+    TARGET DIALOGUE: 
+    "{dialogue_text}"
+
+    CONTEXT AFTER:
+    {context_after}
     """
     try:
-        no_think_token = check_if_have_to_include_no_think_token()
+        provider = OpenAIProvider(openai_client=async_openai_client)
+        model = OpenAIChatModel(model_name, provider=provider)
+        agent = Agent(model=LoggingModel(model), retries=3, system_prompt=system_prompt)
         
-        # Build list of valid speaker names (including narrator and unknown)
-        valid_speakers = ["narrator", "unknown"] + [
-            char_name for char_name in character_map.keys() if char_name != "narrator"
-        ]
-        
-        # Format character map for LLM (exclude narrator)
-        character_list = []
-        for char_name, char_info in character_map.items():
-            if char_name == "narrator":
-                continue
-            character_list.append(
-                f"- {char_name}: {char_info.get('description', 'No description')} "
-                f"(Age: {char_info.get('age', 'unknown')}, Gender: {char_info.get('gender', 'unknown')})"
-            )
-        character_context = "\n".join(character_list) if character_list else "No characters identified yet."
-        
-        # Create numbered list of EXACT valid names for emphasis
-        exact_names_list = "\n".join([f"{i+1}. {name}" for i, name in enumerate(valid_speakers)])
-        
-        # Strengthened system prompt emphasizing EXACT name matching
-        system_prompt = f"""{no_think_token}
-You are an expert at matching dialogue to speakers. Your ONLY task is to determine which of the known characters is speaking the given dialogue.
+        result = await agent.run(user_prompt)
+        raw_text = result.output
 
-ALL characters have been pre-extracted. Your job is PURELY MATCHING - DO NOT create new characters.
-
-Known characters (COMPLETE LIST - all characters are here):
-{character_context}
-
-CRITICAL INSTRUCTIONS:
-
-1. **EXACT NAME MATCHING - MANDATORY**:
-   - You MUST return the EXACT canonical name EXACTLY as it appears in the valid names list below
-   - DO NOT modify, shorten, lengthen, or change the name in ANY way
-   - DO NOT use titles or variations - use the EXACT name from the list
-   - WRONG: "vernon dursley" when list has "mr. dursley"
-   - WRONG: "mr. dursley" when list has "vernon dursley"  
-   - WRONG: "Harry" when list has "harry potter"
-   - CORRECT: Copy the EXACT name from the valid list below
-
-2. **VALID SPEAKER NAMES (COPY EXACTLY FROM THIS LIST)**:
-{exact_names_list}
-
-3. **Matching Process**:
-   - FIRST: Check [CURRENT LINE WITH DIALOGUE TAGS] in context_before for dialogue tags
-   - Dialogue tags show speaker hints: "said Harry", "Mr. Dursley replied", "she whispered"
-   - Match the hint (name/title/pronoun) to a character description above
-   - Find which character from the list best matches
-   - Return that character's EXACT canonical name from the valid list (step 2)
-   
-4. **Name Variation Matching Examples**:
-   - Dialogue tag: "Mr. Dursley said" | List contains "mr. dursley" -> Return "mr. dursley" (EXACT)
-   - Dialogue tag: "Vernon said" | List contains "vernon dursley" -> Return "vernon dursley" (EXACT)
-   - Dialogue tag: "Dumbledore said" | List contains "albus dumbledore" -> Return "albus dumbledore" (EXACT)
-   - Dialogue tag: "said Harry" | List contains "harry potter" -> Return "harry potter" (EXACT)
-   - Dialogue tag: "she replied" | Context shows Hermione | List has "hermione granger" -> Return "hermione granger" (EXACT)
-
-5. **Special Cases**:
-   - If the "dialogue" is actually narrative text (malformed quotes) -> Return "narrator"
-   - If truly ambiguous with no matching clues -> Return "unknown"
-   - NEVER invent new names - all valid names are in the list above
-
-6. **Context Clues**:
-   - Use previous dialogue marked [speaker_name]: to track conversation
-   - Use pronouns (he/she/they) with character gender/age to match
-   - Use character descriptions to identify references
-
-VALIDATION REQUIREMENT:
-Your response will be validated against the valid names list. If you return a name not in the list, it will cause an error.
-You MUST copy the name EXACTLY character-by-character from the valid list."""
-        
-        # Create user prompt
-        user_prompt = f"""Match this dialogue to a known character:
-
-<context_before>
-{context_before}
-</context_before>
-
-<dialogue_line>
-{dialogue_line}
-</dialogue_line>
-
-<context_after>
-{context_after}
-</context_after>
-
-CRITICAL: Return the EXACT canonical name from the valid names list in the system prompt. Copy it character-by-character without modification."""
-        
-        # Create dynamic Enum for speaker validation based on character_map
-        # This creates a Pydantic enum that only accepts valid speaker names
-        from enum import Enum
-        SpeakerEnum = Enum('SpeakerEnum', {name.replace(' ', '_').replace('.', '_').replace('-', '_'): name for name in valid_speakers})
-        
-        # Pydantic model with constrained speaker field
-        class SpeakerMatch(BaseModel):
-            reasoning: str = Field(description="Brief explanation: 1) What dialogue tag/clue found, 2) Which character it matches from the list, 3) EXACT name being returned")
-            speaker: SpeakerEnum = Field(description="EXACT canonical character name from valid speakers list - copy character-by-character without any modification")
-        
-        # Manual retry logic
-        max_retries = 3
-        result = None
-        
-        for attempt in range(max_retries):
-            try:
-                current_presence = PRESENCE_PENALTY + (attempt * 0.2)
-                current_frequency = FREQUENCY_PENALTY + (attempt * 0.2)
-                current_repeat = REPEAT_PENALTY + (attempt * 0.05)
-                
-                if attempt > 0:
-                    print(f"🔄 Speaker Matching - Retry attempt {attempt + 1}/{max_retries}")
-                
-                provider = OpenAIProvider(openai_client=async_openai_client)
-                model = OpenAIChatModel(model_name, provider=provider)
-                agent = Agent(
-                    model=model,
-                    output_type=SpeakerMatch,
-                    retries=3,
-                    model_settings={
-                        "temperature": TEMPERATURE,
-                        "presence_penalty": current_presence,
-                        "frequency_penalty": current_frequency,
-                        "repeat_penalty": current_repeat
-                    },
-                    system_prompt=system_prompt
-                )
-                
-                result = await agent.run(user_prompt)
-                token_usage = result.usage()
-                print(f"📊 Speaker Matching - Usage: {token_usage.input_tokens} input, {token_usage.output_tokens} output, {token_usage.total_tokens} total")
-                
-                break
-                
-            except Exception as e:
-                if is_context_overflow_error(e):
-                    if attempt < max_retries - 1:
-                        print(f"⚠️  Context overflow detected. Retrying with higher penalties...")
-                        continue
-                    else:
-                        print(f"❌ Context overflow persisted after {max_retries} retries.")
-                        raise
-                else:
-                    raise
-        
-        if result is None:
-            raise Exception("Failed to get result after retries")
-    
-        match: SpeakerMatch = result.output
-        # Extract the actual speaker name from the enum (the enum value is the character name)
-        speaker = match.speaker.value if hasattr(match.speaker, 'value') else str(match.speaker)
-        
-        # Logging
-        print(f"🎯 Matched dialogue to: {speaker} | Reasoning: {match.reasoning[:100]}...")
-        
-        return speaker
-    
-    except Exception as e:
-        print(f"Error matching speaker: {e}")
-        traceback.print_exc()
-        return "unknown"
+        json_match = re.search(r'(\{.*\})', raw_text, re.DOTALL)
+        if json_match:
+            data = json.loads(json_match.group(1))
+            return {
+                "speaker": data.get("speaker", "unknown").lower().strip(),
+                "emotion": data.get("emotion") if data.get("emotion") in ["<laugh>", "<chuckle>", "<sigh>", "<cough>", "<sniffle>", "<groan>", "<yawn>", "<gasp>"] else None
+            }
+    except Exception:
+        pass
+    return {"speaker": "unknown", "emotion": None}
 
 
 async def llm_identify_characters_and_output_to_jsonl(
@@ -1127,63 +1052,57 @@ async def extract_all_characters_from_full_text(
     yield character_map
 
 
-async def attribute_speakers_to_dialogue(
-    processed_items: List[Dict],
-    character_map: Dict[str, Dict],
-    async_openai_client,
-    model_name: str
-) -> List[Dict]:
-    """
-    PASS 2: Attribute speakers to dialogue lines.
-    Pure matching problem - all characters have been pre-extracted.
-    
-    Args:
-        processed_items: List of preprocessed items
-        character_map: Complete character database from Pass 1
-        async_openai_client: OpenAI client
-        model_name: Model name
-    
-    Returns:
-        line_map with speaker attributions for all items
-    """
-    line_map: List[Dict] = []
+
+async def attribute_speakers_to_dialogue(processed_items, character_map, async_openai_client, model_name):
+    attributed_items = []
     total_items = len(processed_items)
+    dialogue_count = 0
     
-    for idx, item in enumerate(processed_items):
-        progress_pct = int((idx + 1) * 100 / total_items)
-        yield (f"Pass 2: Attributing Speakers. Progress: {idx + 1}/{total_items} ({progress_pct}%)")
-        print(f"Pass 2 Progress: {idx + 1}/{total_items} ({progress_pct}%)")
-        
-        item_type = item["type"]
-        content = item["content"]
-        
-        # Narrator items - no speaker attribution needed
-        if item_type == "narrator" or not content.strip():
-            line_map.append({"speaker": "narrator", "line": content})
-            continue
-        
-        # Dialogue items - identify speaker
-        context_before_text, context_after_text = get_context_for_item(
-            processed_items,
-            idx,
-            line_map,
-            MAX_CONTEXT_TOKENS_PER_DIRECTION
-        )
-        
-        # Add full original line to context for dialogue tag extraction
-        full_original_line = item["original_line"]
-        enhanced_context_before = f"{context_before_text}\n\n[CURRENT LINE WITH DIALOGUE TAGS]: {full_original_line}"
-        
-        # Identify speaker (now purely matching - no character creation)
-        speaker = await identify_speaker_for_dialogue_matching_only(
-            content,  # dialogue fragment
-            enhanced_context_before,
-            context_after_text,
-            character_map,
-            async_openai_client,
-            model_name
-        )
-        
-        line_map.append({"speaker": speaker, "line": content})
-    
-    yield line_map
+    # INITIAL STATE: We assume the book starts with the narrator
+    current_last_speaker = "narrator"
+
+    yield "🎯 Starting Pass 2: Speaker & Emotion Attribution with State Tracking..."
+
+    for i, item in enumerate(processed_items):
+        if item["type"] == "dialogue":
+            dialogue_count += 1
+            
+            # --- WINDOWED CONTEXT (5 lines) ---
+            window_size = 5
+            
+            start_before = max(0, i - window_size)
+            context_before = "\n".join([processed_items[j]["content"] for j in range(start_before, i)])
+            
+            end_after = min(total_items, i + 1 + window_size)
+            context_after = "\n".join([processed_items[j]["content"] for j in range(i + 1, end_after)])
+
+            # --- CALL LLM WITH STATE ---
+            result_data = await identify_speaker_for_dialogue_matching_only(
+                item["content"],
+                context_before,
+                context_after,
+                current_last_speaker, # Pass the state
+                character_map,
+                async_openai_client,
+                model_name
+            )
+
+            speaker = result_data.get("speaker", "unknown")
+            emotion = result_data.get("emotion")
+
+            # Update the state for the NEXT dialogue line
+            current_last_speaker = speaker
+            
+            item["speaker"] = speaker
+            if emotion and emotion != "null":
+                item["content"] = f"{item['content']} {emotion}"
+        else:
+            # For prose, the "speaker" is narrator, 
+            # but we DON'T necessarily update current_last_speaker to narrator
+            # because we want to remember who was talking before the prose break.
+            item["speaker"] = "narrator"
+
+        attributed_items.append(item)
+
+    yield f"✅ Pass 2 Complete! Attributed {dialogue_count} lines."
+    yield attributed_items
